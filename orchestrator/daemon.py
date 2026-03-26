@@ -17,6 +17,7 @@ from . import db
 from .config import Config, load_config
 from .github_api import GitHubAPI, GitHubAPIError
 from .logging_setup import setup_logging
+from .models import TaskType
 from .worktree import create_worktree, remove_worktree, slugify
 
 logger = logging.getLogger(__name__)
@@ -88,14 +89,16 @@ class Daemon:
         self._spawn_pending_agents()
 
     def _discover_new_tasks(self):
-        """Poll GitHub for issues with trigger label, add new ones to DB."""
+        """Poll GitHub for issues with trigger or question label, add new ones to DB."""
         try:
-            issues = self.github.get_issues_by_label(self.config.labels.trigger)
+            ready_issues = self.github.get_issues_by_label(self.config.labels.trigger)
+            question_issues = self.github.get_issues_by_label(self.config.labels.question)
         except GitHubAPIError as e:
             logger.warning("Failed to poll GitHub issues: %s", e)
             return
 
-        for issue in issues:
+        # Process agent::ready (action) issues
+        for issue in ready_issues:
             issue_number = issue["number"]
             existing = db.get_task_by_issue(issue_number)
 
@@ -104,14 +107,38 @@ class Daemon:
                     issue_number=issue_number,
                     title=issue.get("title", ""),
                     description=issue.get("body", "") or "",
+                    task_type="action",
                 )
                 db.log_event(
                     "task_discovered",
                     task_id=task_id,
-                    details=f"Issue #{issue_number}: {issue.get('title', '')}",
+                    details=f"Issue #{issue_number}: {issue.get('title', '')} [action]",
                 )
                 logger.info(
-                    "Discovered new task: #%d %s",
+                    "Discovered new action task: #%d %s",
+                    issue_number,
+                    issue.get("title", ""),
+                )
+
+        # Process agent::question issues
+        for issue in question_issues:
+            issue_number = issue["number"]
+            existing = db.get_task_by_issue(issue_number)
+
+            if existing is None:
+                task_id = db.create_task(
+                    issue_number=issue_number,
+                    title=issue.get("title", ""),
+                    description=issue.get("body", "") or "",
+                    task_type="question",
+                )
+                db.log_event(
+                    "task_discovered",
+                    task_id=task_id,
+                    details=f"Issue #{issue_number}: {issue.get('title', '')} [question]",
+                )
+                logger.info(
+                    "Discovered new question task: #%d %s",
                     issue_number,
                     issue.get("title", ""),
                 )
@@ -126,7 +153,10 @@ class Daemon:
         pending = db.get_pending_tasks(limit=available_slots)
         for task in pending:
             try:
-                self._spawn_one_agent(task)
+                if task.task_type == TaskType.QUESTION:
+                    self._spawn_question_agent(task)
+                else:
+                    self._spawn_one_agent(task)
             except Exception as e:
                 logger.error(
                     "Failed to spawn agent for #%d: %s",
@@ -136,16 +166,21 @@ class Daemon:
                 )
                 db.mark_task_failed(task.id, str(e))
                 try:
+                    # Remove appropriate trigger label based on task type
+                    if task.task_type == TaskType.QUESTION:
+                        remove_label = self.config.labels.question
+                    else:
+                        remove_label = self.config.labels.trigger
                     self.github.update_labels(
                         task.issue_number,
                         add=[self.config.labels.failed],
-                        remove=[self.config.labels.trigger],
+                        remove=[remove_label],
                     )
                 except GitHubAPIError:
                     pass
 
     def _spawn_one_agent(self, task):
-        """Spawn a single agent for a task."""
+        """Spawn a single agent for an action task (implements changes, opens PR)."""
         # 1. Claim the task atomically
         agent_id_placeholder = f"agent-{task.issue_number}-{int(time.time())}"
         if not db.claim_task(task.id, agent_id_placeholder):
@@ -192,6 +227,51 @@ class Daemon:
         self.running_agents[agent_id] = proc
         logger.info("Spawned %s for issue #%d", agent_id, task.issue_number)
 
+    def _spawn_question_agent(self, task):
+        """Spawn a single agent for a question task (respond in issue, no code changes).
+
+        Unlike action tasks, question tasks do NOT create a git worktree or branch.
+        The agent runs in the repo root and is asked to just answer the question.
+        """
+        # 1. Claim the task atomically
+        agent_id_placeholder = f"question-{task.issue_number}-{int(time.time())}"
+        if not db.claim_task(task.id, agent_id_placeholder):
+            logger.debug(
+                "Could not claim task #%d (already claimed)", task.issue_number
+            )
+            return
+
+        # 2. Update GitHub labels
+        self.github.update_labels(
+            task.issue_number,
+            add=[self.config.labels.processing],
+            remove=[self.config.labels.question],
+        )
+
+        # 3. No worktree creation for question tasks - use repo root directly
+        worktree_path = self.config.orchestrator.repo_root
+        # Dummy branch name (not used for questions but keeps API consistent)
+        branch_name = f"question/{task.issue_number}"
+
+        # 4. Spawn the claude agent (is_question=True)
+        agent_id, proc = agent_module.spawn_agent(
+            task=task,
+            config=self.config,
+            worktree_path=worktree_path,
+            branch_name=branch_name,
+            is_question=True,
+        )
+
+        # 5. Update DB
+        db.update_task(task.id, agent_id=agent_id, branch_name=None)
+        log_file = f"{self.config.orchestrator.log_dir}/{agent_id}.log"
+        db.create_agent(agent_id, task.id, proc.pid, log_file)
+        db.log_event("agent_spawned", task_id=task.id, agent_id=agent_id)
+
+        # 6. Track in memory
+        self.running_agents[agent_id] = proc
+        logger.info("Spawned question agent %s for issue #%d", agent_id, task.issue_number)
+
     def _reap_finished_agents(self):
         """Check for completed agent subprocesses and handle their results."""
         finished = agent_module.reap_agents(self.running_agents)
@@ -217,7 +297,98 @@ class Daemon:
             del self.running_agents[agent_id]
 
     def _handle_agent_success(self, agent_id, task):
-        """Agent exited 0. Create PR, update labels, clean up worktree."""
+        """Agent exited 0. Handle success based on task type.
+
+        For action tasks: Create PR, update labels, clean up worktree.
+        For question tasks: Post agent response as comment, mark done.
+        """
+        if task.task_type == TaskType.QUESTION:
+            self._handle_question_success(agent_id, task)
+        else:
+            self._handle_action_success(agent_id, task)
+
+    def _handle_question_success(self, agent_id, task):
+        """Handle successful question task: post agent's response as a comment."""
+        # Get agent info for log file path
+        agent_info = db.get_agent(agent_id)
+        log_file = agent_info.log_file if agent_info else None
+
+        # Read the agent's response from the log file
+        response_text = ""
+        if log_file:
+            try:
+                with open(log_file, "r") as f:
+                    response_text = f.read()
+                # Extract the meaningful part (after the prompt was given)
+                # The log may contain the full conversation, so just use it as-is
+            except Exception as e:
+                logger.warning("Could not read agent log file for #%d: %s", task.issue_number, e)
+
+        # Build the response comment
+        if response_text.strip():
+            comment_body = (
+                f"## Answer from AI Assistant\n\n"
+                f"{response_text.strip()}\n\n"
+                f"---\n"
+                f"_This response was generated by an AI agent (question mode)._"
+            )
+        else:
+            comment_body = (
+                "_The agent completed but no response content was captured. "
+                "Check the agent logs for details._"
+            )
+
+        try:
+            # Update labels
+            self.github.update_labels(
+                task.issue_number,
+                add=[self.config.labels.done],
+                remove=[self.config.labels.processing],
+            )
+
+            # Post response as comment on issue
+            self.github.add_issue_comment(
+                task.issue_number,
+                comment_body,
+            )
+
+            # Update DB
+            db.mark_task_done(task.id, "", None)
+            db.mark_agent_dead(agent_id)
+            db.log_event(
+                "task_completed",
+                task_id=task.id,
+                agent_id=agent_id,
+                details="Question answered via issue comment",
+            )
+
+            logger.info(
+                "Question task #%d answered successfully.", task.issue_number
+            )
+
+        except Exception as e:
+            logger.error(
+                "Post-success handling failed for question #%d: %s",
+                task.issue_number,
+                e,
+                exc_info=True,
+            )
+            self.github.update_labels(
+                task.issue_number,
+                add=[self.config.labels.failed],
+                remove=[self.config.labels.processing],
+            )
+            self.github.add_issue_comment(
+                task.issue_number,
+                f"Agent answered but failed to post response: {e}",
+            )
+            db.mark_task_failed(
+                task.id, f"Question answered but failed to post comment: {e}"
+            )
+            db.mark_agent_dead(agent_id)
+
+    def _handle_action_success(self, agent_id, task):
+        """Handle successful action task: create PR, update labels, clean up worktree."""
         try:
             # Create PR
             pr = self.github.create_pull_request(
@@ -291,6 +462,15 @@ class Daemon:
                     e,
                     exc_info=True,
                 )
+                self.github.update_labels(
+                    task.issue_number,
+                    add=[self.config.labels.failed],
+                    remove=[self.config.labels.processing],
+                )
+                self.github.add_issue_comment(
+                    task.issue_number,
+                    f"Agent completed but failed to create PR: {e}",
+                )
                 db.mark_task_failed(
                     task.id, f"Agent succeeded but PR creation failed: {e}"
                 )
@@ -309,8 +489,21 @@ class Daemon:
             )
 
     def _handle_agent_failure(self, agent_id, task, returncode):
-        """Agent exited non-zero. Retry or mark as permanently failed."""
+        """Agent exited non-zero. Retry or mark as permanently failed.
+
+        For question tasks, retries use agent::question label.
+        For action tasks, retries use agent::ready label.
+        Question tasks don't have worktrees to clean up.
+        """
         new_retry = db.increment_retry(task.id)
+
+        # Determine which label to use for retry (question vs action)
+        if task.task_type == TaskType.QUESTION:
+            retry_label = self.config.labels.question
+            failure_label = self.config.labels.question
+        else:
+            retry_label = self.config.labels.trigger
+            failure_label = self.config.labels.trigger
 
         if new_retry < self.config.agent.max_retries:
             # Retry
@@ -318,7 +511,7 @@ class Daemon:
             try:
                 self.github.update_labels(
                     task.issue_number,
-                    add=[self.config.labels.trigger],
+                    add=[retry_label],
                     remove=[self.config.labels.processing],
                 )
             except GitHubAPIError:
@@ -363,15 +556,18 @@ class Daemon:
             details=f"exit_code={returncode} retry={new_retry}",
         )
 
-        # Clean up worktree (best effort)
-        try:
-            remove_worktree(
-                self.config.orchestrator.repo_root,
-                self.config.orchestrator.worktree_dir,
-                task.issue_number,
-            )
-        except Exception:
-            pass
+        # Clean up worktree for action tasks only (question tasks have no worktree)
+        if task.task_type != TaskType.QUESTION:
+            try:
+                remove_worktree(
+                    self.config.orchestrator.repo_root,
+                    self.config.orchestrator.worktree_dir,
+                    task.issue_number,
+                )
+            except Exception as e:
+                logger.warning(
+                    "Worktree cleanup failed for #%d: %s", task.issue_number, e
+                )
 
     def _check_agent_timeouts(self):
         """Kill agents that have exceeded the timeout."""
