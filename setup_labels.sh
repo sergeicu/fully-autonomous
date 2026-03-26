@@ -37,6 +37,7 @@ create_label() {
 
 # Agent workflow labels
 create_label "agent::ready" "5843AD" "Ready for autonomous agent"
+create_label "agent::question" "7B68EE" "Question for agent to answer"
 create_label "agent::processing" "22863A" "Agent is working on this"
 create_label "agent::done" "2E8B57" "Agent completed work"
 create_label "agent::failed" "CB2431" "Agent failed to complete"

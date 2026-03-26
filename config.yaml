@@ -13,6 +13,7 @@ orchestrator:
 
 labels:
   trigger: "agent::ready"
+  question: "agent::question"
   processing: "agent::processing"
   done: "agent::done"
   failed: "agent::failed"

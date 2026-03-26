@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
-from .models import AgentProcess, AgentStatus, Task, TaskStatus
+from .models import AgentProcess, AgentStatus, Task, TaskStatus, TaskType
 
 # Module-level path set by init_db(); all other functions read this.
 _db_path: str = ""
@@ -97,6 +97,7 @@ def _row_to_task(row: sqlite3.Row) -> Task:
         title=row["title"],
         description=row["description"],
         status=TaskStatus(row["status"]),
+        task_type=TaskType(row["task_type"]) if row["task_type"] else TaskType.ACTION,
         agent_id=row["agent_id"],
         branch_name=row["branch_name"],
         pr_url=row["pr_url"],
@@ -176,7 +177,7 @@ def get_task(task_id: int) -> Optional[Task]:
         conn.close()
 
 
-def create_task(issue_number: int, title: str, description: str) -> int:
+def create_task(issue_number: int, title: str, description: str, task_type: str = "action") -> int:
     """
     Insert a new task row for a GitHub issue.
 
@@ -184,6 +185,8 @@ def create_task(issue_number: int, title: str, description: str) -> int:
         issue_number: The GitHub issue number (must be unique).
         title: Issue title used for display and branch naming.
         description: Full issue body / description.
+        task_type: Either 'action' (implement changes, open PR) or 'question'
+                   (respond in issue only, no code changes).
 
     Returns:
         The integer primary key (id) of the newly created task row.
@@ -192,10 +195,10 @@ def create_task(issue_number: int, title: str, description: str) -> int:
     try:
         cursor = conn.execute(
             """
-            INSERT INTO tasks (issue_number, title, description, status, created_at)
-            VALUES (?, ?, ?, 'pending', ?)
+            INSERT INTO tasks (issue_number, title, description, status, task_type, created_at)
+            VALUES (?, ?, ?, 'pending', ?, ?)
             """,
-            (issue_number, title, description, datetime.utcnow()),
+            (issue_number, title, description, task_type, datetime.utcnow()),
         )
         conn.commit()
         return cursor.lastrowid
@@ -256,7 +259,7 @@ def update_task(task_id: int, **kwargs) -> None:
         return
 
     allowed_columns = {
-        "status", "agent_id", "branch_name", "pr_url", "pr_number",
+        "status", "task_type", "agent_id", "branch_name", "pr_url", "pr_number",
         "error", "retry_count", "started_at", "completed_at",
     }
     filtered = {k: v for k, v in kwargs.items() if k in allowed_columns}

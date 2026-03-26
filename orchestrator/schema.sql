@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     title TEXT,
     description TEXT,
     status TEXT DEFAULT 'pending',
+    task_type TEXT DEFAULT 'action',   -- 'action' or 'question'
     agent_id TEXT,
     branch_name TEXT,
     pr_url TEXT,

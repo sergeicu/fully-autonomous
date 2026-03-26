@@ -14,7 +14,7 @@ from typing import Dict, List, Tuple
 
 from .config import Config
 from .models import Task
-from .prompts import build_agent_prompt
+from .prompts import build_agent_prompt, build_question_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +29,7 @@ def spawn_agent(
     config: Config,
     worktree_path: str,
     branch_name: str,
+    is_question: bool = False,
 ) -> Tuple[str, subprocess.Popen]:
     """Spawn a Claude Code agent subprocess for a task.
 
@@ -54,21 +55,34 @@ def spawn_agent(
         task: The Task to work on.
         config: The Config object (provides binary path, config dir, model, log dir).
         worktree_path: Filesystem path to the git worktree where the agent runs.
+                      For question tasks, this is the repo root (no worktree created).
         branch_name: The git branch name pre-created in the worktree.
+                    For question tasks, this may be a dummy value.
+        is_question: If True, the agent is answering a question (no code changes).
+                    Uses build_question_prompt instead of build_agent_prompt.
 
     Returns:
         Tuple of (agent_id, Popen process).
         ``agent_id`` is a string of the form ``"agent-<issue_number>-<unix_ts>"``.
     """
     agent_id = f"agent-{task.issue_number}-{int(time.time())}"
+    if is_question:
+        agent_id = f"question-{task.issue_number}-{int(time.time())}"
 
     # Build the natural-language prompt the agent will act on.
-    prompt = build_agent_prompt(
-        issue_number=task.issue_number,
-        title=task.title,
-        description=task.description or "",
-        branch_name=branch_name,
-    )
+    if is_question:
+        prompt = build_question_prompt(
+            issue_number=task.issue_number,
+            title=task.title,
+            description=task.description or "",
+        )
+    else:
+        prompt = build_agent_prompt(
+            issue_number=task.issue_number,
+            title=task.title,
+            description=task.description or "",
+            branch_name=branch_name,
+        )
 
     # Absolute path to this agent's log file.
     log_file = os.path.join(config.orchestrator.log_dir, f"{agent_id}.log")

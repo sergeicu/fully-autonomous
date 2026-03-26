@@ -20,6 +20,13 @@ class TaskStatus(str, Enum):
     FAILED = "failed"
 
 
+class TaskType(str, Enum):
+    """Type of task derived from a GitHub issue label."""
+
+    ACTION = "action"     # agent::ready - implement changes, PR
+    QUESTION = "question"  # agent::question - just respond in issue
+
+
 class AgentStatus(str, Enum):
     """Lifecycle states for a spawned agent subprocess."""
 
@@ -34,6 +41,9 @@ class Task:
 
     A task moves through states: PENDING -> RUNNING -> DONE | FAILED.
     On failure it may be retried up to max_retries times, cycling back to PENDING.
+
+    The task_type field distinguishes between ACTION tasks (implement changes,
+    open PR) and QUESTION tasks (respond in issue only, no code changes).
     """
 
     id: int
@@ -41,6 +51,7 @@ class Task:
     title: str
     description: str
     status: TaskStatus = TaskStatus.PENDING
+    task_type: TaskType = TaskType.ACTION
     agent_id: Optional[str] = None
     branch_name: Optional[str] = None
     pr_url: Optional[str] = None

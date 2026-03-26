@@ -50,6 +50,7 @@ class LabelsConfig:
     """GitHub issue label names used to drive the workflow state machine."""
 
     trigger: str
+    question: str
     processing: str
     done: str
     failed: str
@@ -169,6 +170,7 @@ def load_config(config_path: str) -> Config:
     lbl_raw = raw["labels"]
     labels_cfg = LabelsConfig(
         trigger=lbl_raw["trigger"],
+        question=lbl_raw["question"],
         processing=lbl_raw["processing"],
         done=lbl_raw["done"],
         failed=lbl_raw["failed"],

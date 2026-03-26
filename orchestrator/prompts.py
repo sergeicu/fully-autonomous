@@ -46,6 +46,35 @@ You are an autonomous coding agent working on GitHub issue #{issue_number}: "{ti
 """
 
 
+_QUESTION_PROMPT_TEMPLATE = """\
+You are an autonomous coding assistant answering a question about GitHub issue #{issue_number}: "{title}"
+
+## Issue Description
+
+{description}
+
+## Your Task
+
+The human who filed this issue is asking a question — they do NOT want you to make code changes.
+Your job is to:
+1. Read `CLAUDE.md` in the repository root for project context.
+2. Understand the question being asked.
+3. Provide a clear, helpful answer directly in your response.
+
+## How to Respond
+
+- Answer the question thoroughly and accurately.
+- If code examples help illustrate your answer, include them.
+- If you need to see more of the codebase to answer properly, you may explore files.
+- Do NOT make any commits, branches, or code changes.
+- Do NOT create pull requests.
+- Do NOT interact with the GitHub API or modify labels.
+- When you have answered the question, exit with code 0.
+
+Your response will be posted as a comment on the GitHub issue by the orchestrator.
+"""
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -86,4 +115,31 @@ def build_agent_prompt(
         title=title,
         description=description,
         branch_name=branch_name,
+    )
+
+
+def build_question_prompt(
+    issue_number: int,
+    title: str,
+    description: str,
+) -> str:
+    """Build the prompt for a Claude Code agent answering a question in an issue.
+
+    This is used when an issue has the `agent::question` label. The agent is
+    asked to understand the question and provide a helpful answer — NO code
+    changes, commits, or branches are made. The response is posted as a comment
+    on the issue by the orchestrator.
+
+    Args:
+        issue_number: GitHub issue number.
+        title: Issue title.
+        description: Issue body/description text (the question being asked).
+
+    Returns:
+        The full prompt string for a conversation-only agent.
+    """
+    return _QUESTION_PROMPT_TEMPLATE.format(
+        issue_number=issue_number,
+        title=title,
+        description=description,
     )
