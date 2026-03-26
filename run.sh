@@ -34,7 +34,8 @@ if [ -f data/orchestrator.pid ]; then
 fi
 
 echo "Starting orchestrator daemon..."
-nohup python3 -m orchestrator run >> logs/orchestrator.log 2>&1 &
+# Disable any proxy — direct connection to GitHub
+nohup HTTPS_PROXY="" https_proxy="" HTTP_PROXY="" python3 -m orchestrator run >> logs/orchestrator.log 2>&1 &
 DAEMON_PID=$!
 echo "$DAEMON_PID" > data/orchestrator.pid
 

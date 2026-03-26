@@ -256,16 +256,45 @@ class Daemon:
             )
 
         except Exception as e:
-            logger.error(
-                "Post-success handling failed for #%d: %s",
-                task.issue_number,
-                e,
-                exc_info=True,
+            # Check if it's the "no commits" case — agent had nothing to do
+            no_commits = (
+                "no commits between" in str(e).lower()
+                or "already exists" in str(e).lower()
             )
-            db.mark_task_failed(
-                task.id, f"Agent succeeded but PR creation failed: {e}"
-            )
-            db.mark_agent_dead(agent_id)
+            if no_commits:
+                logger.info(
+                    "Agent for #%d found no new commits — nothing to PR, marking done.",
+                    task.issue_number,
+                )
+                self.github.update_labels(
+                    task.issue_number,
+                    add=[self.config.labels.done],
+                    remove=[self.config.labels.processing],
+                )
+                self.github.add_issue_comment(
+                    task.issue_number,
+                    "Agent ran but found no changes needed — repository is already in "
+                    "the requested state.",
+                )
+                db.mark_task_done(task.id, "", None)
+                db.mark_agent_dead(agent_id)
+                db.log_event(
+                    "task_completed",
+                    task_id=task.id,
+                    agent_id=agent_id,
+                    details="No commits — nothing to PR",
+                )
+            else:
+                logger.error(
+                    "Post-success handling failed for #%d: %s",
+                    task.issue_number,
+                    e,
+                    exc_info=True,
+                )
+                db.mark_task_failed(
+                    task.id, f"Agent succeeded but PR creation failed: {e}"
+                )
+                db.mark_agent_dead(agent_id)
 
         # Clean up worktree (best effort)
         try:
