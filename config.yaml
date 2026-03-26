@@ -1,0 +1,26 @@
+github:
+  owner: "sergeicu"
+  repo: "fully-autonomous"
+  token_env_var: "GITHUB_TOKEN"
+  api_base: "https://api.github.com"
+
+orchestrator:
+  poll_interval_seconds: 60
+  max_concurrent_agents: 3
+  worktree_dir: "./worktrees"
+  log_dir: "./logs"
+  db_path: "./data/state.db"
+
+labels:
+  trigger: "agent::ready"
+  processing: "agent::processing"
+  done: "agent::done"
+  failed: "agent::failed"
+
+agent:
+  branch_prefix: "agent"
+  max_retries: 2
+  timeout_seconds: 1800
+  claude_binary: "~/.local/bin/claude"
+  claude_config_dir: "~/.claude-minimax"
+  model: "sonnet"
