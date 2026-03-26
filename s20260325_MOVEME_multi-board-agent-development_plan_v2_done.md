@@ -11,24 +11,24 @@ All files were built as planned in `plan_v2.md`. Below is a complete inventory w
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `config.yaml` | ~30 | Runtime configuration (GitHub, orchestrator, labels, agent settings) |
+| `config.yaml` | ~31 | Runtime configuration (GitHub, orchestrator, labels, agent settings) |
 | `orchestrator/__init__.py` | 1 | Package marker |
-| `orchestrator/models.py` | ~80 | `Task`, `AgentProcess` dataclasses; `TaskStatus`, `AgentStatus` enums |
+| `orchestrator/models.py` | ~95 | `Task`, `AgentProcess` dataclasses; `TaskStatus`, `AgentStatus`, `TaskType` enums |
 | `orchestrator/config.py` | ~240 | Frozen dataclass config loader with path resolution |
-| `orchestrator/schema.sql` | ~60 | SQLite schema: `tasks`, `agents`, `events` tables + indexes |
-| `orchestrator/db.py` | ~460 | Full CRUD layer (init, task ops, agent ops, event log) |
+| `orchestrator/schema.sql` | ~61 | SQLite schema: `tasks`, `agents`, `events` tables + indexes |
+| `orchestrator/db.py` | ~465 | Full CRUD layer (init, task ops, agent ops, event log) |
 | `orchestrator/github_api.py` | ~650 | GitHub REST API client with retry, pagination, error hierarchy |
 | `orchestrator/worktree.py` | ~440 | Git worktree lifecycle (create, remove, push, slugify) |
 | `orchestrator/logging_setup.py` | ~70 | Rotating file + console logging with noise suppression |
-| `orchestrator/prompts.py` | ~110 | Agent prompt template builder |
-| `orchestrator/agent.py` | ~220 | Claude Code subprocess spawner, reaper, killer |
-| `orchestrator/daemon.py` | ~440 | Main polling loop: discover → claim → spawn → reap → timeout → recover → shutdown |
+| `orchestrator/prompts.py` | ~165 | Agent prompt template builders (action + question modes) |
+| `orchestrator/agent.py` | ~248 | Claude Code subprocess spawner, reaper, killer |
+| `orchestrator/daemon.py` | ~555 | Main polling loop: discover → claim → spawn → reap → timeout → recover → shutdown |
 | `orchestrator/cli.py` | ~205 | CLI: status, list, spawn, stop, logs commands |
 | `orchestrator/__main__.py` | ~70 | Entry point routing `run` → daemon, other commands → CLI |
 | `.gitignore` | ~20 | Ignores logs/, data/, worktrees/, __pycache__/, .env, IDE files |
 | `CLAUDE.md` | ~50 | Project conventions for AI agents (10 rules) |
 | `run.sh` | ~47 | nohup daemon launcher with PID file management |
-| `setup_labels.sh` | ~51 | GitHub label creator (one-time setup) |
+| `setup_labels.sh` | ~52 | GitHub label creator (one-time setup) |
 
 **Total: 18 files**
 
@@ -42,12 +42,12 @@ All modules import cleanly with no `ImportError`, `AttributeError`, or syntax er
 
 ```
 ✅ orchestrator package imports OK
-✅ models.py OK (Task, AgentProcess, TaskStatus, AgentStatus)
+✅ models.py OK (Task, AgentProcess, TaskStatus, AgentStatus, TaskType)
 ✅ config.py OK (load_config, Config)
 ✅ db.py OK (init_db, create_task, get_task_by_issue, claim_task, etc.)
 ✅ github_api.py OK (GitHubAPI, GitHubAPIError)
 ✅ worktree.py OK (create_worktree, remove_worktree, slugify)
-✅ prompts.py OK (build_agent_prompt)
+✅ prompts.py OK (build_agent_prompt, build_question_prompt)
 ✅ agent.py OK (spawn_agent, reap_agents, kill_agent)
 ✅ daemon.py OK (Daemon class)
 ✅ cli.py OK (handle_cli_command, print_help)
@@ -116,6 +116,7 @@ Loaded `config.yaml` with a test token and verified all fields resolve correctly
 ✅ orchestrator.log_dir: (resolved absolute path)
 ✅ orchestrator.db_path: (resolved absolute path)
 ✅ labels.trigger: agent::ready
+✅ labels.question: agent::question
 ✅ labels.processing: agent::processing
 ✅ labels.done: agent::done
 ✅ labels.failed: agent::failed
@@ -196,7 +197,7 @@ run()
   └─ _recover_state()                 ← reconcile orphaned 'running' tasks
   └─ while not shutdown:
        └─ _poll_cycle()
-            ├─ _discover_new_tasks()     ← GET issues?label=agent::ready
+            ├─ _discover_new_tasks()     ← GET issues?label=agent::ready + agent::question
             ├─ _reap_finished_agents()   ← poll() each subprocess
             ├─ _check_agent_timeouts()   ← kill if elapsed > timeout
             └─ _spawn_pending_agents()   ← claim → labels → worktree → spawn
@@ -207,9 +208,15 @@ run()
 ### 3.2 Label State Machine
 
 ```
+# Action tasks (agent::ready)
 agent::ready  → (daemon discovers) →  agent::processing  → (success) →  agent::done
                                        └→ (failure, retries left) →  agent::ready  (loop)
                                        └→ (failure, max retries) →  agent::failed
+
+# Question tasks (agent::question)
+agent::question  → (daemon discovers) →  agent::processing  → (success) →  agent::done
+                                            └→ (failure, retries left) →  agent::question  (loop)
+                                            └→ (failure, max retries) →  agent::failed
 ```
 
 ### 3.3 Worktree Isolation
@@ -274,11 +281,51 @@ kill $(cat data/orchestrator.pid)
 
 ### Trigger an Agent
 
-Label any GitHub issue with `agent::ready`. The daemon will pick it up within 60 seconds (poll interval) and spawn an agent.
+Label any GitHub issue with `agent::ready` to have the agent implement changes and open a PR. Label with `agent::question` to have the agent answer a question and respond in the issue comment. The daemon will pick up labeled issues within 60 seconds (poll interval).
 
 ---
 
-## 6. Known Limitations
+## 6. agent::question — Conversational Q&A Mode
+
+Added: 2026-03-25
+
+The `agent::question` label enables a lightweight conversational mode where the agent answers a question without making any code changes or opening PRs.
+
+### How it works
+
+1. User adds `agent::question` label to an issue
+2. Orchestrator discovers it within 60 seconds and creates a question task
+3. Agent spawns in the **repo root** (no worktree created) with a special prompt
+4. Agent reads CLAUDE.md and answers the question
+5. Agent exits with response captured in log file
+6. Orchestrator reads the log and posts response as a comment on the issue
+7. Labels updated to `agent::done`
+
+### Differences from action tasks
+
+| Aspect | Action (`agent::ready`) | Question (`agent::question`) |
+|--------|-------------------------|------------------------------|
+| Git worktree | Created at `worktrees/issue-{N}/` | None — runs in repo root |
+| Branch | `agent/{N}-{slug}` created | No branch |
+| Prompt | Action template (implement changes) | Question template (answer only) |
+| Success | PR created, link posted | Response comment posted |
+| Fail | Retries with `agent::ready` | Retries with `agent::question` |
+| Worktree cleanup | Yes | N/A (no worktree) |
+
+### Example usage
+
+```
+# Ask a question about the codebase
+Label: agent::question
+Title: "How does the agent spawning work?"
+Body: "Can someone explain the flow from _spawn_pending_agents to spawn_agent?"
+
+# Result: A helpful answer posted as a comment within minutes
+```
+
+---
+
+## 7. Known Limitations
 
 1. **Disk space:** Server at ~96% usage. Worktrees are cleaned up aggressively after PR creation, but monitor `data/` growth.
 2. **No systemd:** Uses `nohup`/`tmux` for daemon management on the shared lab server.
