@@ -1,16 +1,23 @@
 """
 CLI interface for the autonomous agent orchestrator.
 
-Provides commands: status, list, spawn, stop, logs
+Provides commands: status, list, spawn, stop, logs, quit, restart
 """
 
 import os
 import signal as _signal
 import sqlite3
+import subprocess
 import sys
+import time
 
 from . import db
 from .config import Config
+
+
+def _orchestrator_pid_file(repo_root: str) -> str:
+    """Return the path to the orchestrator PID file."""
+    return os.path.join(repo_root, "data", "orchestrator.pid")
 
 
 def handle_cli_command(args: list, config: Config):
@@ -39,6 +46,10 @@ def handle_cli_command(args: list, config: Config):
             print("Usage: python3 -m orchestrator logs <agent_id>")
             sys.exit(1)
         show_logs(args[1], config)
+    elif cmd == "quit":
+        quit_orchestrator(config)
+    elif cmd == "restart":
+        restart_orchestrator(config)
     elif cmd == "help":
         print_help()
     else:
@@ -190,6 +201,90 @@ def show_logs(agent_id: str, config: Config):
         print(line, end="")
 
 
+def quit_orchestrator(config: Config):
+    """Send SIGTERM to the orchestrator daemon, wait for graceful shutdown."""
+    pid_file = _orchestrator_pid_file(config.orchestrator.repo_root)
+
+    if not os.path.exists(pid_file):
+        print("Orchestrator is not running (PID file not found).")
+        return
+
+    with open(pid_file) as f:
+        pid = int(f.read().strip())
+
+    # Check if actually running
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        print(f"Orchestrator is not running (PID $pid not found).")
+        os.remove(pid_file)
+        return
+
+    print(f"Sending SIGTERM to orchestrator (PID $pid)...")
+    os.kill(pid, _signal.SIGTERM)
+
+    # Wait up to 10 seconds for graceful shutdown
+    for _ in range(20):
+        time.sleep(0.5)
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            # Process has exited
+            break
+    else:
+        # Still running after 10 seconds — SIGKILL
+        print("Orchestrator did not exit gracefully, sending SIGKILL...")
+        try:
+            os.kill(pid, _signal.SIGKILL)
+            time.sleep(0.5)
+        except OSError:
+            pass
+
+    # Clean up PID file
+    if os.path.exists(pid_file):
+        os.remove(pid_file)
+    print("Orchestrator stopped.")
+
+
+def restart_orchestrator(config: Config):
+    """Stop the orchestrator if running, then restart it via run.sh."""
+    pid_file = _orchestrator_pid_file(config.orchestrator.repo_root)
+
+    # Check if running and stop it
+    if os.path.exists(pid_file):
+        with open(pid_file) as f:
+            pid = int(f.read().strip())
+        try:
+            os.kill(pid, 0)
+            print(f"Stopping orchestrator (PID $pid)...")
+            os.kill(pid, _signal.SIGTERM)
+            # Wait for graceful shutdown
+            for _ in range(20):
+                time.sleep(0.5)
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    break
+            else:
+                os.kill(pid, _signal.SIGKILL)
+                time.sleep(0.5)
+        except OSError:
+            pass
+        if os.path.exists(pid_file):
+            os.remove(pid_file)
+    else:
+        print("Orchestrator not running, starting fresh...")
+
+    # Remove stale PID file if it exists
+    if os.path.exists(pid_file):
+        os.remove(pid_file)
+
+    # Restart via run.sh (blocks)
+    run_sh = os.path.join(config.orchestrator.repo_root, "run.sh")
+    print("Restarting orchestrator via run.sh...")
+    subprocess.run([run_sh])
+
+
 def print_help():
     """Print CLI help."""
     print("Usage: python3 -m orchestrator <command> [args]")
@@ -201,4 +296,6 @@ def print_help():
     print("  spawn <issue#>    Manually queue an issue")
     print("  stop <agent_id>   Kill a running agent")
     print("  logs <agent_id>   Show agent logs")
+    print("  quit               Stop the orchestrator daemon gracefully")
+    print("  restart            Stop and restart the orchestrator daemon")
     print("  help              Show this help")

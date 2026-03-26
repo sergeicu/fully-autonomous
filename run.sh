@@ -39,9 +39,20 @@ nohup env HTTPS_PROXY="" https_proxy="" HTTP_PROXY="" python3 -m orchestrator ru
 DAEMON_PID=$!
 echo "$DAEMON_PID" > data/orchestrator.pid
 
+# Wait for daemon to start and write its own PID
+sleep 1
+
+# Check if daemon is still running
+if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+    echo "Daemon failed to start. Check logs/orchestrator.log"
+    rm -f data/orchestrator.pid
+    exit 1
+fi
+
 echo "Orchestrator started (PID $DAEMON_PID)"
 echo ""
 echo "Commands:"
 echo "  View logs:    tail -f logs/orchestrator.log"
 echo "  Check status: python3 -m orchestrator status"
-echo "  Stop:         kill $DAEMON_PID"
+echo "  Stop:         python3 -m orchestrator quit"
+echo "  Restart:      python3 -m orchestrator restart"
