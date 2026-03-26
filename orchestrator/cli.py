@@ -33,9 +33,18 @@ def handle_cli_command(args: list, config: Config):
         list_tasks(config)
     elif cmd == "spawn":
         if len(args) < 2:
-            print("Usage: python3 -m orchestrator spawn <issue_number>")
+            print("Usage: python3 -m orchestrator spawn <owner/repo> <issue_number>")
             sys.exit(1)
-        manual_spawn(int(args[1]), config)
+        if len(args) < 3:
+            print("Usage: python3 -m orchestrator spawn <owner/repo> <issue_number>")
+            sys.exit(1)
+        owner_repo = args[1]
+        try:
+            issue_number = int(args[2])
+        except ValueError:
+            print(f"Error: issue_number must be an integer, got: {args[2]}")
+            sys.exit(1)
+        manual_spawn(owner_repo, issue_number, config)
     elif cmd == "stop":
         if len(args) < 2:
             print("Usage: python3 -m orchestrator stop <agent_id>")
@@ -73,9 +82,12 @@ def show_status(config: Config):
     status_counts = {row["status"]: row["cnt"] for row in cursor.fetchall()}
     conn.close()
 
+    # Show watched repos
+    repo_names = [f"{r.owner}/{r.repo}" for r in config.github.repos]
+
     print("ORCHESTRATOR STATUS")
     print("=" * 40)
-    print(f"Repository: {config.github.owner}/{config.github.repo}")
+    print(f"Repositories: {', '.join(repo_names)}")
     print(f"Poll interval: {config.orchestrator.poll_interval_seconds}s")
     print(f"Max agents: {config.orchestrator.max_concurrent_agents}")
     print()
@@ -96,7 +108,7 @@ def show_status(config: Config):
             pid = agent.pid if agent else "?"
             print(
                 f"  #{task.issue_number} [{task.agent_id}] PID={pid}"
-                f" - {task.title}"
+                f" - {task.title} ({task.repo_owner}/{task.repo_name})"
             )
     else:
         print("No running agents.")
@@ -119,26 +131,48 @@ def list_tasks(config: Config):
         return
 
     print(
-        f"{'#':>5} {'Status':>10} {'Retries':>7} {'Title':<40} {'PR':<10}"
+        f"{'#':>5} {'Repo':>20} {'Status':>10} {'Retries':>7} {'Title':<30} {'PR':<10}"
     )
-    print("-" * 80)
+    print("-" * 90)
     for t in tasks:
         pr = f"PR#{t['pr_number']}" if t["pr_number"] else ""
-        title = (t["title"] or "")[:40]
+        title = (t["title"] or "")[:30]
+        repo = f"{t['repo_owner']}/{t['repo_name']}" if t['repo_owner'] else "unknown"
         print(
-            f"#{t['issue_number']:>4} {t['status']:>10}"
-            f" {t['retry_count']:>7} {title:<40} {pr:<10}"
+            f"#{t['issue_number']:>4} {repo:>20} {t['status']:>10}"
+            f" {t['retry_count']:>7} {title:<30} {pr:<10}"
         )
 
 
-def manual_spawn(issue_number: int, config: Config):
-    """Manually queue an issue for agent processing."""
+def manual_spawn(owner_repo: str, issue_number: int, config: Config):
+    """Manually queue an issue for agent processing.
+
+    Args:
+        owner_repo: GitHub owner/repo string (e.g. "sergeicu/my-project")
+        issue_number: The GitHub issue number
+    """
     db.init_db(config.orchestrator.db_path)
 
-    existing = db.get_task_by_issue(issue_number)
+    # Parse owner/repo
+    parts = owner_repo.split("/")
+    if len(parts) != 2:
+        print(f"Error: owner/repo must be in 'owner/repo' format, got: {owner_repo}")
+        sys.exit(1)
+    owner, repo = parts
+
+    # Verify repo is configured
+    matching_repos = [r for r in config.github.repos if r.owner == owner and r.repo == repo]
+    if not matching_repos:
+        print(f"Error: repo {owner_repo} is not configured.")
+        print("Configured repos:")
+        for r in config.github.repos:
+            print(f"  - {r.owner}/{r.repo}")
+        sys.exit(1)
+
+    existing = db.get_task_by_issue(issue_number, owner, repo)
     if existing:
         print(
-            f"Task for issue #{issue_number} already exists"
+            f"Task for issue #{issue_number} in {owner_repo} already exists"
             f" (status: {existing.status})"
         )
         if existing.status in ("done", "failed"):
@@ -148,11 +182,12 @@ def manual_spawn(issue_number: int, config: Config):
         return
 
     task_id = db.create_task(
-        issue_number, f"Manual spawn #{issue_number}", ""
+        issue_number, f"Manual spawn #{issue_number}", "",
+        repo_owner=owner, repo_name=repo,
     )
     print(
-        f"Task created (id={task_id}). The daemon will pick it up on the next"
-        " cycle."
+        f"Task created (id={task_id}) for issue #{issue_number} in {owner_repo}."
+        " The daemon will pick it up on the next cycle."
     )
     print("Make sure the daemon is running: ./run.sh")
 
@@ -290,12 +325,12 @@ def print_help():
     print("Usage: python3 -m orchestrator <command> [args]")
     print()
     print("Commands:")
-    print("  run               Start the orchestrator daemon")
-    print("  status            Show orchestrator status")
-    print("  list              List all tasks")
-    print("  spawn <issue#>    Manually queue an issue")
-    print("  stop <agent_id>   Kill a running agent")
-    print("  logs <agent_id>   Show agent logs")
-    print("  quit               Stop the orchestrator daemon gracefully")
-    print("  restart            Stop and restart the orchestrator daemon")
-    print("  help              Show this help")
+    print("  run                            Start the orchestrator daemon")
+    print("  status                         Show orchestrator status")
+    print("  list                           List all tasks")
+    print("  spawn <owner/repo> <issue#>    Manually queue an issue")
+    print("  stop <agent_id>                Kill a running agent")
+    print("  logs <agent_id>                Show agent logs")
+    print("  quit                           Stop the orchestrator daemon gracefully")
+    print("  restart                        Stop and restart the orchestrator daemon")
+    print("  help                           Show this help")

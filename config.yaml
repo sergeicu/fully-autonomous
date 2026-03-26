@@ -1,8 +1,13 @@
 github:
-  owner: "sergeicu"
-  repo: "fully-autonomous"
   token_env_var: "GITHUB_TOKEN"
   api_base: "https://api.github.com"
+  repos:
+    - owner: "sergeicu"
+      repo: "fully-autonomous"
+      local_path: "./"
+    - owner: "sergeicu"
+      repo: "sergeicu-skills"
+      local_path: "./sergeicu-skills/"      
 
 orchestrator:
   poll_interval_seconds: 60

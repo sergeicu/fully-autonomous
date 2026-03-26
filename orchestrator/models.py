@@ -44,6 +44,9 @@ class Task:
 
     The task_type field distinguishes between ACTION tasks (implement changes,
     open PR) and QUESTION tasks (respond in issue only, no code changes).
+
+    The repo_owner and repo_name fields identify which GitHub repository this
+    task belongs to, enabling the orchestrator to watch multiple repos.
     """
 
     id: int
@@ -52,6 +55,8 @@ class Task:
     description: str
     status: TaskStatus = TaskStatus.PENDING
     task_type: TaskType = TaskType.ACTION
+    repo_owner: str = ""   # GitHub owner/org for this task's repo
+    repo_name: str = ""    # GitHub repo name for this task
     agent_id: Optional[str] = None
     branch_name: Optional[str] = None
     pr_url: Optional[str] = None

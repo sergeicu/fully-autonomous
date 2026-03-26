@@ -24,13 +24,21 @@ import yaml
 
 
 @dataclass(frozen=True)
-class GitHubConfig:
-    """GitHub API connectivity settings."""
+class RepoConfig:
+    """A single GitHub repository that the orchestrator watches."""
 
     owner: str
     repo: str
+    local_path: str  # absolute path to the local git clone
+
+
+@dataclass(frozen=True)
+class GitHubConfig:
+    """GitHub API connectivity settings."""
+
     token: str       # actual token value read from the environment
     api_base: str
+    repos: tuple     # tuple of RepoConfig objects (immutable)
 
 
 @dataclass(frozen=True)
@@ -148,11 +156,25 @@ def load_config(config_path: str) -> Config:
             f"  export {token_env_var}=<your-token>"
         )
 
+    # Parse the list of repos (supports both legacy single-repo and new multi-repo)
+    repos_raw = gh_raw.get("repos", [])
+    if not repos_raw:
+        # Backward compatibility: if no repos list, treat owner/repo as single entry
+        repos_raw = [{"owner": gh_raw["owner"], "repo": gh_raw["repo"], "local_path": str(base_dir)}]
+
+    repo_configs = tuple(
+        RepoConfig(
+            owner=r["owner"],
+            repo=r["repo"],
+            local_path=_resolve_path(r["local_path"], base_dir),
+        )
+        for r in repos_raw
+    )
+
     github_cfg = GitHubConfig(
-        owner=gh_raw["owner"],
-        repo=gh_raw["repo"],
         token=token,
         api_base=gh_raw["api_base"],
+        repos=repo_configs,
     )
 
     # --- Orchestrator ---

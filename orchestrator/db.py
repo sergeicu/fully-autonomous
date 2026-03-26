@@ -98,6 +98,8 @@ def _row_to_task(row: sqlite3.Row) -> Task:
         description=row["description"],
         status=TaskStatus(row["status"]),
         task_type=TaskType(row["task_type"]) if row["task_type"] else TaskType.ACTION,
+        repo_owner=row["repo_owner"] or "",
+        repo_name=row["repo_name"] or "",
         agent_id=row["agent_id"],
         branch_name=row["branch_name"],
         pr_url=row["pr_url"],
@@ -136,21 +138,23 @@ def _row_to_agent(row: sqlite3.Row) -> AgentProcess:
 # ---------------------------------------------------------------------------
 
 
-def get_task_by_issue(issue_number: int) -> Optional[Task]:
+def get_task_by_issue(issue_number: int, repo_owner: str = "", repo_name: str = "") -> Optional[Task]:
     """
-    Retrieve the task associated with a GitHub issue number.
+    Retrieve the task associated with a GitHub issue number and repo.
 
     Args:
         issue_number: The GitHub issue number to look up.
+        repo_owner: The GitHub owner/org name (default "" for backward compat).
+        repo_name: The GitHub repo name (default "" for backward compat).
 
     Returns:
-        A Task if one exists for this issue, otherwise None.
+        A Task if one exists for this issue+repo, otherwise None.
     """
     conn = _get_connection()
     try:
         cursor = conn.execute(
-            "SELECT * FROM tasks WHERE issue_number = ?",
-            (issue_number,),
+            "SELECT * FROM tasks WHERE issue_number = ? AND repo_owner = ? AND repo_name = ?",
+            (issue_number, repo_owner, repo_name),
         )
         row = cursor.fetchone()
         return _row_to_task(row) if row else None
@@ -177,16 +181,18 @@ def get_task(task_id: int) -> Optional[Task]:
         conn.close()
 
 
-def create_task(issue_number: int, title: str, description: str, task_type: str = "action") -> int:
+def create_task(issue_number: int, title: str, description: str, task_type: str = "action", repo_owner: str = "", repo_name: str = "") -> int:
     """
     Insert a new task row for a GitHub issue.
 
     Args:
-        issue_number: The GitHub issue number (must be unique).
+        issue_number: The GitHub issue number (unique per repo).
         title: Issue title used for display and branch naming.
         description: Full issue body / description.
         task_type: Either 'action' (implement changes, open PR) or 'question'
                    (respond in issue only, no code changes).
+        repo_owner: The GitHub owner/org name.
+        repo_name: The GitHub repo name.
 
     Returns:
         The integer primary key (id) of the newly created task row.
@@ -195,10 +201,10 @@ def create_task(issue_number: int, title: str, description: str, task_type: str 
     try:
         cursor = conn.execute(
             """
-            INSERT INTO tasks (issue_number, title, description, status, task_type, created_at)
-            VALUES (?, ?, ?, 'pending', ?, ?)
+            INSERT INTO tasks (issue_number, repo_owner, repo_name, title, description, status, task_type, created_at)
+            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
             """,
-            (issue_number, title, description, task_type, datetime.utcnow()),
+            (issue_number, repo_owner, repo_name, title, description, task_type, datetime.utcnow()),
         )
         conn.commit()
         return cursor.lastrowid

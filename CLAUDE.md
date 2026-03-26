@@ -4,13 +4,29 @@
 
 This repository contains an autonomous agent orchestration system that monitors GitHub issues and spawns AI coding agents to implement solutions.
 
+## Multi-Repo Architecture
+
+The orchestrator watches multiple GitHub repositories. Each target repository must be cloned locally on the server. Configure repos in `config.yaml` under the `github.repos` section.
+
+Example config:
+```yaml
+github:
+  repos:
+    - owner: "sergeicu"
+      repo: "fully-autonomous"
+      local_path: "./"
+    - owner: "sergeicu"
+      repo: "another-project"
+      local_path: "/lab-share/repos/another-project"
+```
+
 ## Repository Structure
 
 - `orchestrator/` - The orchestrator daemon source code (Python). Do NOT modify these files unless the issue specifically asks you to.
-- `config.yaml` - Orchestrator configuration
+- `config.yaml` - Orchestrator configuration (gitignored - contains local paths)
 - `logs/` - Runtime logs (gitignored)
 - `data/` - SQLite database (gitignored)
-- `worktrees/` - Git worktrees for agent isolation (gitignored)
+- `worktrees/` - Git worktrees for agent isolation (gitignored, per-repo)
 - `s20260325_*.md` - Design documents and specifications
 
 ## Tech Stack
@@ -44,4 +60,4 @@ When you are assigned an issue:
 
 ## Current State
 
-The orchestrator is being built. The design documents describe the system architecture and implementation plan.
+The orchestrator supports multi-repo operation. The design documents describe the system architecture and implementation plan.

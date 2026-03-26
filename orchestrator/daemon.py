@@ -7,6 +7,7 @@ and detects timed-out agents.
 """
 
 import logging
+import os
 import signal
 import subprocess
 import time
@@ -28,14 +29,30 @@ class Daemon:
 
     def __init__(self, config: Config):
         self.config = config
-        self.github = GitHubAPI(
-            config.github.owner,
-            config.github.repo,
-            config.github.token,
-            config.github.api_base,
-        )
+        # Create a GitHubAPI client for each repo, keyed by "owner/repo"
+        self.github_clients: Dict[str, GitHubAPI] = {}
+        self.repo_local_paths: Dict[str, str] = {}  # owner/repo -> local_path
+        for repo_cfg in config.github.repos:
+            key = f"{repo_cfg.owner}/{repo_cfg.repo}"
+            self.github_clients[key] = GitHubAPI(
+                repo_cfg.owner,
+                repo_cfg.repo,
+                config.github.token,
+                config.github.api_base,
+            )
+            self.repo_local_paths[key] = repo_cfg.local_path
         self.running_agents: Dict[str, subprocess.Popen] = {}
         self.shutdown_requested = False
+
+    def _get_github(self, repo_owner: str, repo_name: str) -> GitHubAPI:
+        """Get the GitHubAPI client for a given repo."""
+        key = f"{repo_owner}/{repo_name}"
+        return self.github_clients.get(key)
+
+    def _get_local_path(self, repo_owner: str, repo_name: str) -> str:
+        """Get the local path for a given repo."""
+        key = f"{repo_owner}/{repo_name}"
+        return self.repo_local_paths.get(key, self.config.orchestrator.repo_root)
 
     def run(self):
         """Main entry point. Initialize, then loop until shutdown."""
@@ -48,17 +65,18 @@ class Daemon:
 
         # Verify GitHub token works (warn only — network may be temporarily unavailable)
         try:
-            self.github.verify_token()
+            first_client = next(iter(self.github_clients.values()))
+            first_client.verify_token()
         except GitHubAPIError as e:
             logger.warning("GitHub token verification failed (will retry on first poll): %s", e)
 
         # Recover any orphaned tasks from previous run
         self._recover_state()
 
+        repo_names = [f"{r.owner}/{r.repo}" for r in self.config.github.repos]
         logger.info(
-            "Orchestrator started. Polling %s/%s every %ds. Max %d concurrent agents.",
-            self.config.github.owner,
-            self.config.github.repo,
+            "Orchestrator started. Polling %s every %ds. Max %d concurrent agents.",
+            ", ".join(repo_names),
             self.config.orchestrator.poll_interval_seconds,
             self.config.orchestrator.max_concurrent_agents,
         )
@@ -89,59 +107,69 @@ class Daemon:
         self._spawn_pending_agents()
 
     def _discover_new_tasks(self):
-        """Poll GitHub for issues with trigger or question label, add new ones to DB."""
-        try:
-            ready_issues = self.github.get_issues_by_label(self.config.labels.trigger)
-            question_issues = self.github.get_issues_by_label(self.config.labels.question)
-        except GitHubAPIError as e:
-            logger.warning("Failed to poll GitHub issues: %s", e)
-            return
+        """Poll all configured GitHub repos for issues with trigger or question label."""
+        for repo_cfg in self.config.github.repos:
+            repo_key = f"{repo_cfg.owner}/{repo_cfg.repo}"
+            github = self.github_clients[repo_key]
 
-        # Process agent::ready (action) issues
-        for issue in ready_issues:
-            issue_number = issue["number"]
-            existing = db.get_task_by_issue(issue_number)
+            try:
+                ready_issues = github.get_issues_by_label(self.config.labels.trigger)
+                question_issues = github.get_issues_by_label(self.config.labels.question)
+            except GitHubAPIError as e:
+                logger.warning("Failed to poll GitHub repo %s: %s", repo_key, e)
+                continue
 
-            if existing is None:
-                task_id = db.create_task(
-                    issue_number=issue_number,
-                    title=issue.get("title", ""),
-                    description=issue.get("body", "") or "",
-                    task_type="action",
-                )
-                db.log_event(
-                    "task_discovered",
-                    task_id=task_id,
-                    details=f"Issue #{issue_number}: {issue.get('title', '')} [action]",
-                )
-                logger.info(
-                    "Discovered new action task: #%d %s",
-                    issue_number,
-                    issue.get("title", ""),
-                )
+            # Process agent::ready (action) issues
+            for issue in ready_issues:
+                issue_number = issue["number"]
+                existing = db.get_task_by_issue(issue_number, repo_cfg.owner, repo_cfg.repo)
 
-        # Process agent::question issues
-        for issue in question_issues:
-            issue_number = issue["number"]
-            existing = db.get_task_by_issue(issue_number)
+                if existing is None:
+                    task_id = db.create_task(
+                        issue_number=issue_number,
+                        title=issue.get("title", ""),
+                        description=issue.get("body", "") or "",
+                        task_type="action",
+                        repo_owner=repo_cfg.owner,
+                        repo_name=repo_cfg.repo,
+                    )
+                    db.log_event(
+                        "task_discovered",
+                        task_id=task_id,
+                        details=f"Issue #{issue_number} in {repo_key}: {issue.get('title', '')} [action]",
+                    )
+                    logger.info(
+                        "Discovered new action task: #%d in %s - %s",
+                        issue_number,
+                        repo_key,
+                        issue.get("title", ""),
+                    )
 
-            if existing is None:
-                task_id = db.create_task(
-                    issue_number=issue_number,
-                    title=issue.get("title", ""),
-                    description=issue.get("body", "") or "",
-                    task_type="question",
-                )
-                db.log_event(
-                    "task_discovered",
-                    task_id=task_id,
-                    details=f"Issue #{issue_number}: {issue.get('title', '')} [question]",
-                )
-                logger.info(
-                    "Discovered new question task: #%d %s",
-                    issue_number,
-                    issue.get("title", ""),
-                )
+            # Process agent::question issues
+            for issue in question_issues:
+                issue_number = issue["number"]
+                existing = db.get_task_by_issue(issue_number, repo_cfg.owner, repo_cfg.repo)
+
+                if existing is None:
+                    task_id = db.create_task(
+                        issue_number=issue_number,
+                        title=issue.get("title", ""),
+                        description=issue.get("body", "") or "",
+                        task_type="question",
+                        repo_owner=repo_cfg.owner,
+                        repo_name=repo_cfg.repo,
+                    )
+                    db.log_event(
+                        "task_discovered",
+                        task_id=task_id,
+                        details=f"Issue #{issue_number} in {repo_key}: {issue.get('title', '')} [question]",
+                    )
+                    logger.info(
+                        "Discovered new question task: #%d in %s - %s",
+                        issue_number,
+                        repo_key,
+                        issue.get("title", ""),
+                    )
 
     def _spawn_pending_agents(self):
         """Spawn agents for pending tasks, respecting concurrency limit."""
@@ -159,19 +187,24 @@ class Daemon:
                     self._spawn_one_agent(task)
             except Exception as e:
                 logger.error(
-                    "Failed to spawn agent for #%d: %s",
+                    "Failed to spawn agent for #%d in %s/%s: %s",
                     task.issue_number,
+                    task.repo_owner,
+                    task.repo_name,
                     e,
                     exc_info=True,
                 )
                 db.mark_task_failed(task.id, str(e))
                 try:
+                    github = self._get_github(task.repo_owner, task.repo_name)
+                    if github is None:
+                        continue
                     # Remove appropriate trigger label based on task type
                     if task.task_type == TaskType.QUESTION:
                         remove_label = self.config.labels.question
                     else:
                         remove_label = self.config.labels.trigger
-                    self.github.update_labels(
+                    github.update_labels(
                         task.issue_number,
                         add=[self.config.labels.failed],
                         remove=[remove_label],
@@ -189,23 +222,28 @@ class Daemon:
             )
             return
 
+        # Get correct GitHub client and local path for this task's repo
+        github = self._get_github(task.repo_owner, task.repo_name)
+        local_path = self._get_local_path(task.repo_owner, task.repo_name)
+
         # 2. Update GitHub labels
-        self.github.update_labels(
+        github.update_labels(
             task.issue_number,
             add=[self.config.labels.processing],
             remove=[self.config.labels.trigger],
         )
 
-        # 3. Create worktree
+        # 3. Create worktree inside the target repo's local clone
         slug = slugify(task.title)
+        worktree_base = os.path.join(local_path, "worktrees")
         worktree_path, branch_name = create_worktree(
-            repo_root=self.config.orchestrator.repo_root,
-            worktree_dir=self.config.orchestrator.worktree_dir,
+            repo_root=local_path,
+            worktree_dir=worktree_base,
             issue_number=task.issue_number,
             slug=slug,
             github_token=self.config.github.token,
-            github_owner=self.config.github.owner,
-            github_repo=self.config.github.repo,
+            github_owner=task.repo_owner,
+            github_repo=task.repo_name,
             branch_prefix=self.config.agent.branch_prefix,
         )
 
@@ -225,13 +263,16 @@ class Daemon:
 
         # 6. Track in memory
         self.running_agents[agent_id] = proc
-        logger.info("Spawned %s for issue #%d", agent_id, task.issue_number)
+        logger.info(
+            "Spawned %s for issue #%d in %s/%s",
+            agent_id, task.issue_number, task.repo_owner, task.repo_name,
+        )
 
     def _spawn_question_agent(self, task):
         """Spawn a single agent for a question task (respond in issue, no code changes).
 
         Unlike action tasks, question tasks do NOT create a git worktree or branch.
-        The agent runs in the repo root and is asked to just answer the question.
+        The agent runs in the target repo's local clone and is asked to just answer the question.
         """
         # 1. Claim the task atomically
         agent_id_placeholder = f"question-{task.issue_number}-{int(time.time())}"
@@ -241,15 +282,19 @@ class Daemon:
             )
             return
 
+        # Get correct GitHub client and local path for this task's repo
+        github = self._get_github(task.repo_owner, task.repo_name)
+        local_path = self._get_local_path(task.repo_owner, task.repo_name)
+
         # 2. Update GitHub labels
-        self.github.update_labels(
+        github.update_labels(
             task.issue_number,
             add=[self.config.labels.processing],
             remove=[self.config.labels.question],
         )
 
         # 3. No worktree creation for question tasks - use repo root directly
-        worktree_path = self.config.orchestrator.repo_root
+        worktree_path = local_path
         # Dummy branch name (not used for questions but keeps API consistent)
         branch_name = f"question/{task.issue_number}"
 
@@ -270,7 +315,10 @@ class Daemon:
 
         # 6. Track in memory
         self.running_agents[agent_id] = proc
-        logger.info("Spawned question agent %s for issue #%d", agent_id, task.issue_number)
+        logger.info(
+            "Spawned question agent %s for issue #%d in %s/%s",
+            agent_id, task.issue_number, task.repo_owner, task.repo_name,
+        )
 
     def _reap_finished_agents(self):
         """Check for completed agent subprocesses and handle their results."""
@@ -309,6 +357,9 @@ class Daemon:
 
     def _handle_question_success(self, agent_id, task):
         """Handle successful question task: post agent's response as a comment."""
+        # Get the correct GitHub client for this task's repo
+        github = self._get_github(task.repo_owner, task.repo_name)
+
         # Get agent info for log file path
         agent_info = db.get_agent(agent_id)
         log_file = agent_info.log_file if agent_info else None
@@ -319,8 +370,6 @@ class Daemon:
             try:
                 with open(log_file, "r") as f:
                     response_text = f.read()
-                # Extract the meaningful part (after the prompt was given)
-                # The log may contain the full conversation, so just use it as-is
             except Exception as e:
                 logger.warning("Could not read agent log file for #%d: %s", task.issue_number, e)
 
@@ -340,14 +389,14 @@ class Daemon:
 
         try:
             # Update labels
-            self.github.update_labels(
+            github.update_labels(
                 task.issue_number,
                 add=[self.config.labels.done],
                 remove=[self.config.labels.processing],
             )
 
             # Post response as comment on issue
-            self.github.add_issue_comment(
+            github.add_issue_comment(
                 task.issue_number,
                 comment_body,
             )
@@ -373,15 +422,16 @@ class Daemon:
                 e,
                 exc_info=True,
             )
-            self.github.update_labels(
-                task.issue_number,
-                add=[self.config.labels.failed],
-                remove=[self.config.labels.processing],
-            )
-            self.github.add_issue_comment(
-                task.issue_number,
-                f"Agent answered but failed to post response: {e}",
-            )
+            if github:
+                github.update_labels(
+                    task.issue_number,
+                    add=[self.config.labels.failed],
+                    remove=[self.config.labels.processing],
+                )
+                github.add_issue_comment(
+                    task.issue_number,
+                    f"Agent answered but failed to post response: {e}",
+                )
             db.mark_task_failed(
                 task.id, f"Question answered but failed to post comment: {e}"
             )
@@ -389,9 +439,13 @@ class Daemon:
 
     def _handle_action_success(self, agent_id, task):
         """Handle successful action task: create PR, update labels, clean up worktree."""
+        # Get the correct GitHub client and local path for this task's repo
+        github = self._get_github(task.repo_owner, task.repo_name)
+        local_path = self._get_local_path(task.repo_owner, task.repo_name)
+
         try:
             # Create PR
-            pr = self.github.create_pull_request(
+            pr = github.create_pull_request(
                 title=f"Agent: {task.title} (Closes #{task.issue_number})",
                 body=self._build_pr_body(task),
                 head=task.branch_name,
@@ -399,14 +453,14 @@ class Daemon:
             )
 
             # Update labels
-            self.github.update_labels(
+            github.update_labels(
                 task.issue_number,
                 add=[self.config.labels.done],
                 remove=[self.config.labels.processing],
             )
 
             # Comment on issue
-            self.github.add_issue_comment(
+            github.add_issue_comment(
                 task.issue_number,
                 f"Agent completed work. PR #{pr['number']} is ready for review:"
                 f" {pr['html_url']}",
@@ -423,7 +477,8 @@ class Daemon:
             )
 
             logger.info(
-                "Task #%d completed. PR: %s", task.issue_number, pr["html_url"]
+                "Task #%d completed in %s/%s. PR: %s",
+                task.issue_number, task.repo_owner, task.repo_name, pr["html_url"],
             )
 
         except Exception as e:
@@ -434,15 +489,15 @@ class Daemon:
             )
             if no_commits:
                 logger.info(
-                    "Agent for #%d found no new commits — nothing to PR, marking done.",
-                    task.issue_number,
+                    "Agent for #%d in %s/%s found no new commits — nothing to PR, marking done.",
+                    task.issue_number, task.repo_owner, task.repo_name,
                 )
-                self.github.update_labels(
+                github.update_labels(
                     task.issue_number,
                     add=[self.config.labels.done],
                     remove=[self.config.labels.processing],
                 )
-                self.github.add_issue_comment(
+                github.add_issue_comment(
                     task.issue_number,
                     "Agent ran but found no changes needed — repository is already in "
                     "the requested state.",
@@ -457,17 +512,16 @@ class Daemon:
                 )
             else:
                 logger.error(
-                    "Post-success handling failed for #%d: %s",
-                    task.issue_number,
-                    e,
+                    "Post-success handling failed for #%d in %s/%s: %s",
+                    task.issue_number, task.repo_owner, task.repo_name, e,
                     exc_info=True,
                 )
-                self.github.update_labels(
+                github.update_labels(
                     task.issue_number,
                     add=[self.config.labels.failed],
                     remove=[self.config.labels.processing],
                 )
-                self.github.add_issue_comment(
+                github.add_issue_comment(
                     task.issue_number,
                     f"Agent completed but failed to create PR: {e}",
                 )
@@ -476,11 +530,12 @@ class Daemon:
                 )
                 db.mark_agent_dead(agent_id)
 
-        # Clean up worktree (best effort)
+        # Clean up worktree (best effort) - use the correct local_path for this task
         try:
+            worktree_base = os.path.join(local_path, "worktrees")
             remove_worktree(
-                self.config.orchestrator.repo_root,
-                self.config.orchestrator.worktree_dir,
+                local_path,
+                worktree_base,
                 task.issue_number,
             )
         except Exception as e:
@@ -495,6 +550,10 @@ class Daemon:
         For action tasks, retries use agent::ready label.
         Question tasks don't have worktrees to clean up.
         """
+        # Get the correct GitHub client and local path for this task's repo
+        github = self._get_github(task.repo_owner, task.repo_name)
+        local_path = self._get_local_path(task.repo_owner, task.repo_name)
+
         new_retry = db.increment_retry(task.id)
 
         # Determine which label to use for retry (question vs action)
@@ -509,16 +568,17 @@ class Daemon:
             # Retry
             db.reset_task_to_pending(task.id)
             try:
-                self.github.update_labels(
-                    task.issue_number,
-                    add=[retry_label],
-                    remove=[self.config.labels.processing],
-                )
+                if github:
+                    github.update_labels(
+                        task.issue_number,
+                        add=[retry_label],
+                        remove=[self.config.labels.processing],
+                    )
             except GitHubAPIError:
                 pass
             logger.info(
-                "Task #%d failed (exit %d), will retry (%d/%d)",
-                task.issue_number,
+                "Task #%d in %s/%s failed (exit %d), will retry (%d/%d)",
+                task.issue_number, task.repo_owner, task.repo_name,
                 returncode,
                 new_retry,
                 self.config.agent.max_retries,
@@ -530,22 +590,22 @@ class Daemon:
             )
             db.mark_task_failed(task.id, error_msg)
             try:
-                self.github.update_labels(
-                    task.issue_number,
-                    add=[self.config.labels.failed],
-                    remove=[self.config.labels.processing],
-                )
-                self.github.add_issue_comment(
-                    task.issue_number,
-                    f"Agent failed after {new_retry} attempts. Exit code:"
-                    f" {returncode}. Check logs for details.",
-                )
+                if github:
+                    github.update_labels(
+                        task.issue_number,
+                        add=[self.config.labels.failed],
+                        remove=[self.config.labels.processing],
+                    )
+                    github.add_issue_comment(
+                        task.issue_number,
+                        f"Agent failed after {new_retry} attempts. Exit code:"
+                        f" {returncode}. Check logs for details.",
+                    )
             except GitHubAPIError:
                 pass
             logger.error(
-                "Task #%d permanently failed after %d retries",
-                task.issue_number,
-                new_retry,
+                "Task #%d in %s/%s permanently failed after %d retries",
+                task.issue_number, task.repo_owner, task.repo_name, new_retry,
             )
 
         db.mark_agent_dead(agent_id)
@@ -559,9 +619,10 @@ class Daemon:
         # Clean up worktree for action tasks only (question tasks have no worktree)
         if task.task_type != TaskType.QUESTION:
             try:
+                worktree_base = os.path.join(local_path, "worktrees")
                 remove_worktree(
-                    self.config.orchestrator.repo_root,
-                    self.config.orchestrator.worktree_dir,
+                    local_path,
+                    worktree_base,
                     task.issue_number,
                 )
             except Exception as e:

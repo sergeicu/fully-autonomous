@@ -7,7 +7,9 @@
 
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    issue_number INTEGER NOT NULL UNIQUE,
+    issue_number INTEGER NOT NULL,
+    repo_owner TEXT NOT NULL DEFAULT '',
+    repo_name TEXT NOT NULL DEFAULT '',
     title TEXT,
     description TEXT,
     status TEXT DEFAULT 'pending',
@@ -20,7 +22,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     retry_count INTEGER DEFAULT 0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     started_at TIMESTAMP,
-    completed_at TIMESTAMP
+    completed_at TIMESTAMP,
+    UNIQUE(issue_number, repo_owner, repo_name)
 );
 
 CREATE TABLE IF NOT EXISTS agents (
